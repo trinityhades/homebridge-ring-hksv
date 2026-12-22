@@ -5,7 +5,13 @@ import { logDebug } from 'ring-client-api/util'
 
 const execFileAsync = promisify(execFile)
 
+const hardwareEncoders = ['h264_v4l2m2m', 'h264_videotoolbox'],
+  probeWidth = 1280,
+  probeHeight = 720,
+  probeTimeoutMs = 10_000
+
 export interface FfmpegCapabilities {
+  /** Encoders FFmpeg offers, without hardware encoders that fail to encode. */
   encoders: Set<string>
   hwaccels: Set<string>
 }
@@ -35,14 +41,64 @@ async function getFfmpegOutput(args: string[]) {
   }
 }
 
+/**
+ * FFmpeg lists every encoder it was compiled with, even when the hardware is
+ * missing (h264_v4l2m2m in most containers). Encoding a few frames with the
+ * same constraints as a recording is the only reliable check.
+ */
+async function canEncode(encoder: string) {
+  const encoding = execFileAsync(
+    getFfmpegPath() || 'ffmpeg',
+    [
+      '-hide_banner', '-loglevel', 'error',
+      '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
+      '-s', `${probeWidth}x${probeHeight}`, '-r', '30', '-i', 'pipe:0',
+      '-vcodec', encoder, '-b:v', '1000k',
+      '-pix_fmt', 'yuv420p', '-profile:v', 'baseline', '-level:v', '3.1',
+      ...(encoder === 'h264_videotoolbox'
+        ? ['-allow_sw', '1', '-realtime', '1']
+        : []),
+      '-f', 'null', '-',
+    ],
+    { timeout: probeTimeoutMs, killSignal: 'SIGKILL' },
+  )
+
+  // FFmpeg closes stdin early when the encoder can't be opened
+  encoding.child.stdin?.on('error', () => undefined)
+  encoding.child.stdin?.end(
+    Buffer.alloc((probeWidth * probeHeight * 3) / 2 * 5),
+  )
+
+  try {
+    await encoding
+    return true
+  } catch (e: any) {
+    logDebug(
+      `FFmpeg encoder ${encoder} is not usable: ${String(e.stderr || e.message).trim()}`,
+    )
+    return false
+  }
+}
+
 async function loadCapabilities(): Promise<FfmpegCapabilities> {
   const [encodersOutput, hwaccelsOutput] = await Promise.all([
     getFfmpegOutput(['-hide_banner', '-encoders']),
     getFfmpegOutput(['-hide_banner', '-hwaccels']),
   ])
 
+  const encoders = parseNames(encodersOutput)
+  await Promise.all(
+    hardwareEncoders
+      .filter((encoder) => encoders.has(encoder))
+      .map(async (encoder) => {
+        if (!(await canEncode(encoder))) {
+          encoders.delete(encoder)
+        }
+      }),
+  )
+
   const capabilities = {
-    encoders: parseNames(encodersOutput),
+    encoders,
     hwaccels: parseNames(hwaccelsOutput),
   }
 

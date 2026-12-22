@@ -4,7 +4,6 @@ import type { RingPlatformConfig } from './config.ts'
 import type { SrtpOptions } from '@homebridge/camera-utils'
 import {
   generateSrtpOptions,
-  ReturnAudioTranscoder,
   RtpSplitter,
 } from '@homebridge/camera-utils'
 import type {
@@ -32,7 +31,6 @@ import { debounceTime, delay, take } from 'rxjs/operators'
 import { interval, merge, of, Subject, Subscription } from 'rxjs'
 import { readFile } from 'fs'
 import { promisify } from 'util'
-import { getFfmpegPath } from 'ring-client-api/ffmpeg'
 import {
   RtcpSenderInfo,
   RtcpSrPacket,
@@ -48,6 +46,7 @@ import {
   type FfmpegCapabilities,
 } from './ffmpeg-capabilities.ts'
 import {
+  getHksvAudioArguments,
   getHksvPerformanceMode,
   getHksvRecordingResolutions,
   selectHksvVideoCodec,
@@ -59,6 +58,7 @@ import {
   type MediaIngressLease,
 } from './ring-media-ingress.ts'
 import { normalizeMediaConfig } from './media-config.ts'
+import { startReturnAudio } from './return-audio.ts'
 
 const __dirname = new URL('.', import.meta.url).pathname,
   mediaDirectory = path.join(__dirname.replace(/\/lib\/?$/, ''), 'media'),
@@ -111,18 +111,6 @@ function getLiveStreamAbortError() {
   return error
 }
 
-export function getReturnAudioPrepareStreamRequest(
-  request: PrepareStreamRequest,
-) {
-  // ReturnAudioTranscoder writes this address into the input SDP's c= line.
-  // FFmpeg uses that address for its local UDP bind, so it must be the
-  // Homebridge address, not the HomeKit controller's target address.
-  return {
-    ...request,
-    targetAddress: request.sourceAddress,
-  }
-}
-
 class StreamingSessionWrapper {
   audioSsrc = hap.CameraController.generateSynchronisationSource()
   videoSsrc = hap.CameraController.generateSynchronisationSource()
@@ -140,6 +128,7 @@ class StreamingSessionWrapper {
   private subscriptions = new Subscription()
   private stopped = false
   private pipelineStops: Array<() => void> = []
+  private returnAudioAbort = new AbortController()
 
   constructor(
     sourceSession: MediaIngressLease,
@@ -336,81 +325,41 @@ class StreamingSessionWrapper {
 
     this.pipelineStops.push(() => transcoder.stop())
 
+    this.listenForAudioPackets(request)
+
     let cameraSpeakerActive = false
     // used to send return audio from HomeKit to Ring
-    const returnAudioTranscodedSplitter = new RtpSplitter(({ message }) => {
-        if (!cameraSpeakerActive) {
-          cameraSpeakerActive = true
-          this.streamingSession.activateCameraSpeaker()
-        }
-
-        // deserialize and send to Ring - werift will handle encryption and other header params
-        try {
-          const rtp: RtpPacket | undefined = RtpPacket.deSerialize(message)
-          this.streamingSession.sendAudioPacket(rtp)
-        } catch {
-          // deSerialize will sometimes fail, but the errors can be ignored
-        }
-
-        return null
-      }),
-      releaseReturnAudioFfmpeg = hksvRecordingQueue.trackFfmpegProcess(),
-      returnAudioTranscoder = new ReturnAudioTranscoder({
-        prepareStreamRequest: getReturnAudioPrepareStreamRequest(
-          this.prepareStreamRequest,
-        ),
+    try {
+      await startReturnAudio({
+        prepareStreamRequest: this.prepareStreamRequest,
         startStreamRequest: request,
-        incomingAudioOptions: {
-          ssrc: this.audioSsrc,
-          rtcpPort: 0, // we don't care about rtcp for incoming audio
+        audioSplitter: this.audioSplitter,
+        outgoingAudioSsrc: this.audioSsrc,
+        onAudioPacket: (message) => {
+          if (!cameraSpeakerActive) {
+            cameraSpeakerActive = true
+            this.streamingSession.activateCameraSpeaker()
+          }
+
+          // deserialize and send to Ring - werift will handle encryption and other header params
+          try {
+            this.streamingSession.sendAudioPacket(RtpPacket.deSerialize(message))
+          } catch {
+            // deSerialize will sometimes fail, but the errors can be ignored
+          }
         },
-        outputArgs: [
-          '-acodec',
-          'libopus',
-          '-application',
-          'lowdelay',
-          '-frame_duration',
-          '60',
-          '-flags',
-          '+global_header',
-          '-ar',
-          '48k',
-          '-b:a',
-          '48k',
-          '-bufsize',
-          '192k',
-          '-ac',
-          '2',
-          '-f',
-          'rtp',
-          `rtp://127.0.0.1:${await returnAudioTranscodedSplitter.portPromise}`,
-        ],
-        ffmpegPath: getFfmpegPath(),
-        exitCallback: () => {
-          releaseReturnAudioFfmpeg()
-          this.stop()
-        },
-        logger: {
-          info: logDebug,
-          error: logError,
-        },
-        logLabel: `Return Audio (${this.ringCamera.name})`,
-        returnAudioSplitter: this.audioSplitter,
+        label: `Return Audio (${this.ringCamera.name})`,
+        signal: this.returnAudioAbort.signal,
       })
+    } catch (error) {
+      // Talkback is optional. Keep video and incoming audio running without it.
+      logError(`Failed to start return audio for ${this.ringCamera.name}`)
+      logError(error)
+    }
 
-    this.streamingSession.onCallEnded.pipe(take(1)).subscribe(() => {
-      returnAudioTranscoder.stop()
-      returnAudioTranscodedSplitter.close()
-      releaseReturnAudioFfmpeg()
-    })
-    this.pipelineStops.push(() => {
-      returnAudioTranscoder.stop()
-      returnAudioTranscodedSplitter.close()
-      releaseReturnAudioFfmpeg()
-    })
-
-    this.listenForAudioPackets(request)
-    await returnAudioTranscoder.start()
+    if (this.stopped) {
+      throw getLiveStreamAbortError()
+    }
   }
 
   stop() {
@@ -421,6 +370,7 @@ class StreamingSessionWrapper {
     this.stopped = true
     this.subscriptions.unsubscribe()
     this.pipelineStops.splice(0).forEach((stop) => stop())
+    this.returnAudioAbort.abort()
     this.audioSplitter.close()
     this.transcodedAudioSplitter.close()
     this.videoSplitter.close()
@@ -545,6 +495,10 @@ export class CameraSource
       }
 
       logInfo(`HKSV services enabled for ${this.ringCamera.name}`)
+    } else if (config.enableHksv) {
+      logInfo(
+        `HKSV is disabled for ${this.ringCamera.name} because it has a battery. Turn off disableHksvOnBattery to record it.`,
+      )
     }
 
     this.controller = new hap.CameraController(controllerOptions)
@@ -829,6 +783,10 @@ export class CameraSource
 
   updateRecordingActive(active: boolean) {
     this.recordingActive = active
+    if (active) {
+      // Probe encoders now so the first recording does not wait for it
+      getFfmpegCapabilities().catch(logError)
+    }
     logInfo(`HKSV recording ${active ? 'enabled' : 'disabled'} for ${this.ringCamera.name}`)
   }
 
@@ -1021,6 +979,7 @@ export class CameraSource
 
       recordingTranscoder = await sourceSession.createTranscoder({
         signal: queueAbortController.signal,
+        audio: getHksvAudioArguments(this.recordingConfiguration.audioCodec),
         video: videoArguments,
         output: [
           '-movflags',

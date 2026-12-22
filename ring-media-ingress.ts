@@ -83,6 +83,21 @@ function getAbortError() {
   return error
 }
 
+// Informational messages ring-client-api does not recognize. It logs them as
+// "UNKNOWN MESSAGE" errors, which look like the cause of unrelated failures.
+const ignoredSignalingMethods = new Set(['timed_metadata'])
+
+function ignoreInformationalMessages(session: StreamingSession) {
+  const connection = (session as any).connection
+  if (typeof connection?.handleMessage !== 'function') return
+
+  const handleMessage = connection.handleMessage.bind(connection)
+  connection.handleMessage = (message: any) =>
+    ignoredSignalingMethods.has(message?.method)
+      ? Promise.resolve()
+      : handleMessage(message)
+}
+
 function waitForAbortablePromise<T>(promise: Promise<T>, signal?: AbortSignal) {
   if (!signal) return promise
   if (signal.aborted) return Promise.reject(getAbortError())
@@ -244,6 +259,7 @@ export class RingMediaIngress {
     logInfo(`Starting Ring media ingress for ${this.camera.name} (${consumer})`)
     call.promise = this.camera.startLiveCall().then((session) => {
       call.session = session
+      ignoreInformationalMessages(session)
 
       if (call.ended || this.active !== call) {
         session.stop()

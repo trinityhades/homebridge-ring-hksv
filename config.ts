@@ -1,6 +1,15 @@
 import type { AlarmMode, RingApiOptions } from 'ring-client-api'
 import { logError } from 'ring-client-api/util'
-import { mkdirSync, readFileSync, writeFileSync } from 'fs'
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'fs'
 import type { API } from 'homebridge'
 import { createHash, randomBytes } from 'crypto'
 import { join } from 'path'
@@ -65,6 +74,32 @@ export interface RingPlatformConfig extends RingApiOptions {
   disableLogs?: boolean
 }
 
+/**
+ * Replaces a file without ever leaving it truncated. Writing in place empties
+ * the file first, so a full disk would destroy the whole Homebridge config.
+ */
+function replaceFile(path: string, contents: string) {
+  const filePath = realpathSync(path),
+    temporaryPath = `${filePath}.${process.pid}.tmp`
+
+  try {
+    writeFileSync(temporaryPath, contents, {
+      mode: statSync(filePath).mode,
+      flush: true,
+    })
+
+    try {
+      renameSync(temporaryPath, filePath)
+    } catch (error: any) {
+      // A config file mounted directly into a container can't be replaced
+      if (error.code !== 'EBUSY') throw error
+      copyFileSync(temporaryPath, filePath)
+    }
+  } finally {
+    rmSync(temporaryPath, { force: true })
+  }
+}
+
 export function updateHomebridgeConfig(
   homebridge: API,
   update: (config: string) => string,
@@ -75,7 +110,7 @@ export function updateHomebridgeConfig(
       updatedConfig = update(config)
 
     if (config !== updatedConfig) {
-      writeFileSync(configPath, updatedConfig)
+      replaceFile(configPath, updatedConfig)
       return true
     }
   } catch (error) {

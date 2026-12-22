@@ -218,6 +218,41 @@ function updateRefreshTokenInConfig(
   }
 }
 
+/**
+ * Tracks which token is currently in config.json, because it is not always the
+ * token Ring replaced: push credentials may have been stripped at startup, and
+ * an earlier save may have failed.
+ */
+export function createRefreshTokenSaver(
+  api: API,
+  configRefreshToken: string | undefined,
+  clearRefreshFlags: boolean,
+  pluginVersion: string,
+) {
+  let savedRefreshToken = configRefreshToken
+
+  return (newRefreshToken: string) => {
+    const tokenToReplace = savedRefreshToken
+    if (!tokenToReplace) {
+      return
+    }
+
+    const saved = updateHomebridgeConfig(api, (configContents) =>
+      updateRefreshTokenInConfig(
+        configContents,
+        tokenToReplace,
+        newRefreshToken,
+        clearRefreshFlags,
+        pluginVersion,
+      ),
+    )
+
+    if (saved) {
+      savedRefreshToken = newRefreshToken
+    }
+  }
+}
+
 function enableRefreshOnPluginUpdate(
   api: API,
   config: PlatformConfig & RingPlatformConfig & RefreshTokenAuth,
@@ -387,29 +422,15 @@ export class RingPlatform implements DynamicPlatformPlugin {
           : {}),
         systemId,
       }),
-      refreshTokenToReplace =
-        refreshTokenWithoutPushCredentials && config.refreshToken
-          ? config.refreshToken
-          : undefined
+      saveRefreshToken = createRefreshTokenSaver(
+        this.api,
+        config.refreshToken,
+        Boolean(refreshTokenWithoutPushCredentials),
+        this.pluginVersion,
+      )
 
-    ringApi.onRefreshTokenUpdated.subscribe(
-      ({ oldRefreshToken, newRefreshToken }) => {
-        const configRefreshToken = refreshTokenToReplace ?? oldRefreshToken
-
-        if (!configRefreshToken) {
-          return
-        }
-
-        updateHomebridgeConfig(this.api, (configContents) => {
-          return updateRefreshTokenInConfig(
-            configContents,
-            configRefreshToken,
-            newRefreshToken,
-            Boolean(refreshTokenWithoutPushCredentials),
-            this.pluginVersion,
-          )
-        })
-      },
+    ringApi.onRefreshTokenUpdated.subscribe(({ newRefreshToken }) =>
+      saveRefreshToken(newRefreshToken),
     )
 
     const locations = await ringApi.getLocations(),
