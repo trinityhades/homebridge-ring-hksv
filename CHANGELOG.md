@@ -1,5 +1,23 @@
 # homebridge-ring-hksv
 
+## 16.0.0
+
+### Breaking Changes
+
+- Node.js 20 is no longer supported. Node.js 22.19.0+ (22.x), 24.x, or 26.x is required by `ring-client-api` 15.
+
+### Patch Changes
+
+- Fix `ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY` errors that stopped motion and doorbell notifications from reaching HomeKit, by updating `ring-client-api` to 15.0.1 (#13).
+- Reply to Ring's keepalive pings so streams and recordings are not disconnected after about 30 seconds.
+- Only use a hardware H.264 encoder after checking that it can actually encode. `auto` no longer selects `h264_v4l2m2m` on systems without that hardware, and an explicitly configured hardware codec that does not work falls back to `libx264` (#5, #13).
+- Encode HKSV audio with the sample rate, channel count, and bitrate that HomeKit selected (#5).
+- Log when HKSV is skipped for a camera because `disableHksvOnBattery` is enabled (#5).
+- Fix two-way audio on FFmpeg builds that bind to the exact input address, and keep the live stream running if return audio fails (#10).
+- Stop the return audio FFmpeg process reliably, including when a live stream is closed while it is still starting (#8).
+- Never leave `config.json` truncated if the disk is full when a new Ring refresh token is saved.
+- Stop logging Ring's harmless `timed_metadata` messages as `UNKNOWN MESSAGE` errors (#11).
+
 ## 15.0.0
 
 ### Major Changes

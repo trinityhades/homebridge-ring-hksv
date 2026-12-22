@@ -1,5 +1,8 @@
 import type { RingPlatformConfig } from './config.ts'
+import type { CameraRecordingConfiguration } from 'homebridge'
+import { logInfo } from 'ring-client-api/util'
 import type { FfmpegCapabilities } from './ffmpeg-capabilities.ts'
+import { hap } from './hap.ts'
 import {
   getLegacyHksvPerformanceMode,
   normalizeMediaConfig,
@@ -38,8 +41,20 @@ export function selectHksvVideoCodec(
   const media = normalizeMediaConfig(config)
   const codec = configuredCodec ?? media.recording.codec
 
-  if (codec !== 'auto') {
+  if (codec === 'copy') {
     return codec
+  }
+
+  if (codec !== 'auto') {
+    // An empty set means detection itself failed, so trust the configuration
+    if (!capabilities?.encoders.size || capabilities.encoders.has(codec)) {
+      return codec
+    }
+
+    logInfo(
+      `The configured HKSV codec ${codec} does not work on this system. Using libx264 instead.`,
+    )
+    return 'libx264'
   }
 
   if (media.profile === 'lowPower') {
@@ -55,4 +70,29 @@ export function selectHksvVideoCodec(
   }
 
   return 'libx264'
+}
+
+/** Encodes recording audio in the format HomeKit selected for this camera. */
+export function getHksvAudioArguments(
+  audioCodec: CameraRecordingConfiguration['audioCodec'],
+) {
+  const { AudioRecordingSamplerate } = hap,
+    sampleRates: Record<number, number> = {
+      [AudioRecordingSamplerate.KHZ_8]: 8000,
+      [AudioRecordingSamplerate.KHZ_16]: 16000,
+      [AudioRecordingSamplerate.KHZ_24]: 24000,
+      [AudioRecordingSamplerate.KHZ_32]: 32000,
+      [AudioRecordingSamplerate.KHZ_44_1]: 44100,
+      [AudioRecordingSamplerate.KHZ_48]: 48000,
+    }
+
+  return [
+    '-acodec',
+    'aac',
+    '-ar',
+    sampleRates[audioCodec.samplerate] ?? 48000,
+    '-ac',
+    audioCodec.audioChannels || 1,
+    ...(audioCodec.bitrate ? ['-b:a', `${audioCodec.bitrate}k`] : []),
+  ]
 }

@@ -139,14 +139,31 @@ The `rpi` profile favors remuxing Ring's H.264 video into HomeKit Secure Video
 fragmented MP4 instead of re-encoding it. This is much lighter than libx264, but
 it depends on Ring's current stream being compatible with HomeKit's H.264
 recording requirements. If recording fails in this mode, try
-`cameraVideoCodec: "h264_v4l2m2m"` when your FFmpeg build exposes that encoder,
+`cameraVideoCodec: "h264_v4l2m2m"` when your hardware supports that encoder,
 or fall back to `cameraVideoCodec: "libx264"` with `hksvVideoPreset:
 "ultrafast"`.
+
+Hardware encoders are tested before they are used. If one is configured but does
+not work, which is common in Docker containers, the plugin logs a message and
+records with `libx264` instead.
 
 ### Minimum specifications for HKSV: 
 [TBD - will be added as more users test and report their setups]
 
 ## Troubleshooting
+
+If a camera streams but never records:
+
+1. Look for `HKSV services enabled` for that camera in the Homebridge log. If the
+   log says HKSV is disabled because the camera has a battery, turn off
+   `disableHksvOnBattery`.
+2. In the Home app, set the camera to "Stream & Allow Recording". Recording
+   requires an iCloud+ plan and a home hub.
+3. Trigger motion and look for `Detected Motion` in the log. If it is missing, Ring
+   notifications are not arriving. Update the plugin, then follow the
+   [notification troubleshooting guide](https://github.com/dgreif/ring/wiki/Notification-Troubleshooting).
+4. If motion is logged but nothing is saved, enable `debug` and include the lines
+   from `HKSV recording stream requested` onwards when you open an issue.
 
 For support and debugging:
 
