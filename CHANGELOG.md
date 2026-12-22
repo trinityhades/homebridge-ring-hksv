@@ -15,6 +15,7 @@
 - Log when HKSV is skipped for a camera because `disableHksvOnBattery` is enabled (#5).
 - Fix two-way audio on FFmpeg builds that bind to the exact input address, and keep the live stream running if return audio fails (#10).
 - Stop the return audio FFmpeg process reliably, including when a live stream is closed while it is still starting (#8).
+- Save every new Ring refresh token after a plugin update. Previously only the first was saved until the next restart, so Homebridge could restart with an outdated token and without its notification credentials.
 - Never leave `config.json` truncated if the disk is full when a new Ring refresh token is saved.
 - Stop logging Ring's harmless `timed_metadata` messages as `UNKNOWN MESSAGE` errors (#11).
 

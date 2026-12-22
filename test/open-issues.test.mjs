@@ -24,6 +24,7 @@ import {
   selectHksvVideoCodec,
 } from '../lib/hksv-options.js'
 import { hksvRecordingQueue } from '../lib/hksv-work-queue.js'
+import { createRefreshTokenSaver } from '../lib/ring-platform.js'
 import { getReturnAudioSdp, startReturnAudio } from '../lib/return-audio.js'
 import { RingMediaIngress } from '../lib/ring-media-ingress.js'
 
@@ -257,6 +258,37 @@ test('replaces config.json safely and keeps it intact when writing fails', async
     await chmod(directory, 0o500)
     assert.equal(updateHomebridgeConfig(api, () => 'newer'), false)
     assert.equal(await readFile(link, 'utf8'), 'new')
+  } finally {
+    await chmod(directory, 0o700)
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('saves every refresh token, including after a failed save', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'ring-hksv-')),
+    configPath = path.join(directory, 'config.json'),
+    platform = 'Homebridge Ring HKSV',
+    saved = async () => JSON.parse(await readFile(configPath, 'utf8')).platforms[0]
+
+  try {
+    await writeFile(configPath, JSON.stringify({
+      platforms: [{ platform, refreshToken: 'original', forceRefreshRingApiSession: true }],
+    }))
+    const save = createRefreshTokenSaver(
+      { user: { configPath: () => configPath } }, 'original', true, '16.0.0',
+    )
+
+    save('second')
+    assert.equal((await saved()).refreshToken, 'second')
+    assert.equal((await saved()).forceRefreshRingApiSession, false)
+    save('third')
+    assert.equal((await saved()).refreshToken, 'third')
+
+    await chmod(directory, 0o500)
+    save('lost')
+    await chmod(directory, 0o700)
+    save('fourth')
+    assert.equal((await saved()).refreshToken, 'fourth')
   } finally {
     await chmod(directory, 0o700)
     await rm(directory, { recursive: true, force: true })
